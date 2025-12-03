@@ -37,6 +37,8 @@ export default function HomeScreen() {
     const [selectedGlasses, setSelectedGlasses] = useState("none");
     const [selectedExpression, setSelectedExpression] = useState(1);
 
+    const [otherUsers, setOtherUsers] = useState([]);
+
     const sheetPosition = useRef(new Animated.Value(MAX_SHEET_HEIGHT)).current;
     const mapRef = useRef(null);
 
@@ -56,7 +58,21 @@ export default function HomeScreen() {
         Maps: 0.5,
     };
 
+    const [myUserId, setMyUserId] = useState(null);
 
+    const [currentUserId, setCurrentUserId] = useState(null);
+
+
+    useEffect(() => {
+        const loadUser = async () => {
+            const { data: { user } } = await supabase.auth.getUser();
+            if (user) setMyUserId(user.id);
+        };
+        loadUser();
+    }, []);
+
+
+    // Update points when travel mode changes
     useEffect(() => {
         if (!distanceKm) return;
 
@@ -65,7 +81,6 @@ export default function HomeScreen() {
 
         setPoints(Math.max(5, Math.round(basePoints * multiplier)));
     }, [selectedMode, distanceKm]);
-
 
     // Load user's avatar from Supabase
     useEffect(() => {
@@ -154,6 +169,91 @@ export default function HomeScreen() {
             isMounted = false;
         };
     }, []);
+
+    // Brodcast Location every 10 seconds
+    useEffect(() => {
+        let interval;
+        const sendLocation = async () => {
+            if (!currentLocation) return;
+
+            const { data: { user } } = await supabase.auth.getUser();
+            if (!user) return;
+
+            await supabase
+                .from("online_locations")
+                .upsert({
+                    user_id: user.id,
+                    latitude: currentLocation.latitude,
+                    longitude: currentLocation.longitude,
+                    updated_at: new Date().toISOString(),
+                });
+        };
+
+        // send immediately
+        sendLocation();
+
+        // update every 10 seconds
+        interval = setInterval(sendLocation, 10000);
+
+        return () => clearInterval(interval);
+    }, [currentLocation]);
+
+    // Get Other Users Location
+    useEffect(() => {
+        const fetchOthers = async () => {
+            const { data } = await supabase
+                .from("online_locations")
+                .select("user_id, latitude, longitude, profiles:user_id(username)")
+
+
+            // Remove self from list
+            const { data: { user } } = await supabase.auth.getUser();
+            const others = data.filter(u => u.user_id !== user.id);
+
+            setOtherUsers(others);
+        };
+
+        fetchOthers();
+    }, []);
+
+    // Realtime Subscription
+    useEffect(() => {
+        if (!currentUserId) return;
+
+        const channel = supabase
+            .channel("online-users")
+            .on(
+                "postgres_changes",
+                { event: "*", schema: "public", table: "online_locations" },
+                async ({ new: newData }) => {
+
+                    // get username
+                    const { data: profile } = await supabase
+                        .from("profiles")
+                        .select("username")
+                        .eq("id", newData.user_id)
+                        .single();
+
+                    const enrichedData = {
+                        ...newData,
+                        profiles: { username: profile?.username || null }
+                    };
+
+                    setOtherUsers(prev => {
+                        const updated = prev.filter(u => u.user_id !== enrichedData.user_id);
+                        if (enrichedData.user_id !== currentUserId) {
+                            updated.push(enrichedData);
+                        }
+                        return updated;
+                    });
+                }
+            )
+
+            .subscribe();
+
+        return () => supabase.removeChannel(channel);
+    }, [currentUserId]);
+
 
     // Search for locations using geocoding
     const searchLocation = async (query) => {
@@ -452,6 +552,49 @@ export default function HomeScreen() {
         </View>
     );
 
+    const AvatarMarkerOther = ({ userId }) => {
+        const [avatar, setAvatar] = useState(null);
+
+        useEffect(() => {
+            const load = async () => {
+                const { data } = await supabase
+                    .from("profiles")
+                    .select("*")
+                    .eq("id", userId)
+                    .single();
+                setAvatar(data);
+            };
+            load();
+        }, [userId]);
+
+        if (!avatar) return null;
+
+        const g = avatar.gender === "Other" ? "Male" : avatar.gender;
+        const hairColor = hairColorMap[avatar.hair_color];
+        const hairstyle = avatar.hairstyle === 1 ? "hair1" : "hair2";
+
+        return (
+            <View style={{ width: 55, height: 55 }}>
+                <Image source={baseAssets[avatar.skin_tone]} style={styles.layer} />
+                <Image source={eyeAssets[avatar.eye_color]} style={styles.layer} />
+                <Image source={expressionAssets[avatar.expression]} style={styles.layer} />
+                <Image source={hairAssets[g][hairstyle][hairColor]} style={styles.layer} />
+                <Image source={clothesAssets[avatar.clothing_color]} style={styles.layer} />
+
+                {avatar.glasses !== "none" && (
+                    <Image source={glassesAssets[avatar.glasses]} style={styles.layer} />
+                )}
+            </View>
+        );
+    };
+
+    const styles = {
+        layer: {
+            width: 55, height: 55, position: "absolute", resizeMode: "contain"
+        }
+    };
+
+
     return (
         <View className="flex-1 bg-white">
             {/* Map Section */}
@@ -470,6 +613,23 @@ export default function HomeScreen() {
                 showsBuildings={true}
                 showsTraffic={false}
             >
+                {/* Other Users on Map */}
+                {otherUsers.map(u => (
+                    <Marker
+                        key={u.user_id}
+                        coordinate={{ latitude: u.latitude, longitude: u.longitude }}
+                        title={u.profiles?.username || "Explorer"}
+                        description="Online Player"
+                    >
+                        <View style={{ alignItems: "center" }}>
+                            <AvatarMarkerOther userId={u.user_id} />
+                            <Text style={{ marginTop: -10, fontSize: 12, fontWeight: "600" }}>
+                                {u.profiles?.username || "Explorer"}
+                            </Text>
+                        </View>
+                    </Marker>
+                ))}
+
                 {/* Origin Marker with Custom Avatar */}
                 {currentLocation && (
                     <Marker
